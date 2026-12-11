@@ -1,0 +1,166 @@
+# 形态 2：境外小机网关模板（SS 自动入口 + SS 钉死入口，收割器 30 分钟保鲜）
+# 仅为结构示例：节点/密码/证书均为占位符与假节点，不可直接使用。
+# 真实配置由 scripts/harvest.py 在小机上维护；密码与 state 保密、不入库。
+# 要求 Mihomo >= 1.19.34。钉死入口 fail-closed：只在钉死节点判死时切换。
+
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: false
+unified-delay: true
+
+# DNS：fake-ip + DoH 经家宽出口，防泄漏
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+  default-nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
+  nameserver:
+    - "https://cloudflare-dns.com/dns-query#家宽出口"
+    - "https://dns.google/dns-query#家宽出口"
+
+# SS 入口：自动入口指向家宽出口（自动切换）；钉死入口直指单个钉死节点，
+# 收割器仅在该节点判死时才改写此指向（fail-closed），不因更快而漂移。
+listeners:
+  - name: ss-auto-in
+    type: shadowsocks
+    listen: 0.0.0.0
+    port: 8388
+    cipher: chacha20-ietf-poly1305
+    # 占位符：替换为你自己的强密码（秘密，不要入库/外传）
+    password: "REPLACE_WITH_YOUR_SS_AUTO_PASSWORD"
+    udp: true
+    proxy: "家宽出口"
+  - name: ss-pinned-in
+    type: shadowsocks
+    listen: 0.0.0.0
+    port: 8389
+    cipher: chacha20-ietf-poly1305
+    password: "REPLACE_WITH_YOUR_SS_PINNED_PASSWORD"
+    udp: true
+    proxy: "HOME-US-PINNED-01"
+
+proxies:
+  # 假节点：IP 为文档段 203.0.113.x，证书为占位文本，不可直接用。
+  # 小机在境外直连志愿者节点，无前置拨号。
+  - name: "HOME-US-PINNED-01"
+    type: openvpn
+    server: 203.0.113.31
+    port: 1194
+    proto: udp
+    username: "REPLACE_WITH_NODE_USERNAME"
+    password: "REPLACE_WITH_NODE_PASSWORD"
+    ca: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CA-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    cert: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CLIENT-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    key: |
+      -----BEGIN PRIVATE KEY-----
+      PLACEHOLDER-PRIVATE-KEY-NOT-REAL-DO-NOT-USE
+      -----END PRIVATE KEY-----
+  - name: "HOME-US-01"
+    type: openvpn
+    server: 203.0.113.11
+    port: 1194
+    proto: udp
+    username: "REPLACE_WITH_NODE_USERNAME"
+    password: "REPLACE_WITH_NODE_PASSWORD"
+    ca: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CA-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    cert: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CLIENT-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    key: |
+      -----BEGIN PRIVATE KEY-----
+      PLACEHOLDER-PRIVATE-KEY-NOT-REAL-DO-NOT-USE
+      -----END PRIVATE KEY-----
+  - name: "HOME-US-02"
+    type: openvpn
+    server: 203.0.113.12
+    port: 443
+    proto: tcp
+    username: "REPLACE_WITH_NODE_USERNAME"
+    password: "REPLACE_WITH_NODE_PASSWORD"
+    ca: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CA-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    cert: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CLIENT-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    key: |
+      -----BEGIN PRIVATE KEY-----
+      PLACEHOLDER-PRIVATE-KEY-NOT-REAL-DO-NOT-USE
+      -----END PRIVATE KEY-----
+  # public-vpn 只作备胎，永不进优选
+  - name: "PUBLIC-VPN-SPARE-01"
+    type: openvpn
+    server: 203.0.113.21
+    port: 1194
+    proto: udp
+    username: "REPLACE_WITH_NODE_USERNAME"
+    password: "REPLACE_WITH_NODE_PASSWORD"
+    ca: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CA-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    cert: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CLIENT-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    key: |
+      -----BEGIN PRIVATE KEY-----
+      PLACEHOLDER-PRIVATE-KEY-NOT-REAL-DO-NOT-USE
+      -----END PRIVATE KEY-----
+
+proxy-groups:
+  # 网关无前置链路，前置组为 DIRECT，保持与其余形态一致的分组语义
+  - name: "前置"
+    type: select
+    proxies:
+      - DIRECT
+  - name: "家宽优选"
+    type: url-test
+    proxies:
+      - "HOME-US-01"
+      - "HOME-US-02"
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+  - name: "家宽备胎"
+    type: fallback
+    proxies:
+      - "PUBLIC-VPN-SPARE-01"
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+  - name: "家宽出口"
+    type: fallback
+    proxies:
+      - "家宽优选"
+      - "家宽备胎"
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+  # 重要账号密码支付永不用志愿者出口
+  - name: "总出口"
+    type: select
+    proxies:
+      - "家宽出口"
+
+rules:
+  - MATCH,总出口

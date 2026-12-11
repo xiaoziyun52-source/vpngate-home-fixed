@@ -1,0 +1,51 @@
+# ---- 生成配置（含订阅/UUID/密码/真实节点，永不入库）----
+# 只限定仓库根目录，避免误伤 templates/*.yaml
+/*.yaml
+/*.yml
+/client*.yaml
+/client*.yml
+/config.yaml
+/config.yml
+/output*.yaml
+/subscription*.yaml
+
+# ---- 运行状态与日志 ----
+harvest_state.json
+**/harvest_state.json
+*.log
+logs/
+
+# ---- 秘密与凭据 ----
+.env
+.env.*
+!.env.example
+sspass*.txt
+*password*.txt
+*token*.txt
+*.key
+*.pem
+*.p12
+*.pfx
+credentials*.json
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# ---- 编辑器 / 系统 ----
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# ---- 模板必须入库（占位符 + 假节点）----
+!/templates/
+!/templates/*.yaml
+
+# ---- examples: generated YAML excluded except the dated snapshot example ----
+examples/*.yaml
+examples/*.yml
+!examples/us-airport-merge.yaml

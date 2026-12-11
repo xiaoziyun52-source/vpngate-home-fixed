@@ -1,0 +1,143 @@
+# 形态 1：机场合并模板（机场前置 + 家宽最终出口）
+# 仅为结构示例：订阅/节点/证书均为占位符与假节点，不可直接使用。
+# 真实配置由 scripts/build_pool.py --mode airport 生成，生成文件保密、不入库。
+# 要求 Mihomo >= 1.19.34。
+
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: false
+unified-delay: true
+
+# DNS：fake-ip + DoH 经家宽出口，防泄漏
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  nameserver:
+    - "https://cloudflare-dns.com/dns-query#家宽出口"
+    - "https://dns.google/dns-query#家宽出口"
+  proxy-server-nameserver:
+    - "https://cloudflare-dns.com/dns-query#前置"
+
+proxy-providers:
+  airport:
+    type: http
+    # 占位符：替换为你自己的机场订阅链接（秘密，不要入库/外传）
+    url: "https://REPLACE_WITH_YOUR_AIRPORT_SUBSCRIPTION_URL"
+    interval: 3600
+    path: ./providers/airport.yaml
+    health-check:
+      enable: true
+      url: https://www.gstatic.com/generate_204
+      interval: 300
+
+proxies:
+  # 假节点：IP 为文档段 203.0.113.x，证书为占位文本，不可直接用。
+  # dialer-proxy 指向“前置”，即经机场拨号，志愿者节点为最终出口。
+  - name: "HOME-US-01"
+    type: openvpn
+    server: 203.0.113.11
+    port: 1194
+    proto: udp
+    username: "REPLACE_WITH_NODE_USERNAME"
+    password: "REPLACE_WITH_NODE_PASSWORD"
+    dialer-proxy: "前置"
+    ca: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CA-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    cert: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CLIENT-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    key: |
+      -----BEGIN PRIVATE KEY-----
+      PLACEHOLDER-PRIVATE-KEY-NOT-REAL-DO-NOT-USE
+      -----END PRIVATE KEY-----
+  - name: "HOME-US-02"
+    type: openvpn
+    server: 203.0.113.12
+    port: 443
+    proto: tcp
+    username: "REPLACE_WITH_NODE_USERNAME"
+    password: "REPLACE_WITH_NODE_PASSWORD"
+    dialer-proxy: "前置"
+    ca: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CA-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    cert: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CLIENT-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    key: |
+      -----BEGIN PRIVATE KEY-----
+      PLACEHOLDER-PRIVATE-KEY-NOT-REAL-DO-NOT-USE
+      -----END PRIVATE KEY-----
+  # public-vpn 只作备胎，永不进优选
+  - name: "PUBLIC-VPN-SPARE-01"
+    type: openvpn
+    server: 203.0.113.21
+    port: 1194
+    proto: udp
+    username: "REPLACE_WITH_NODE_USERNAME"
+    password: "REPLACE_WITH_NODE_PASSWORD"
+    dialer-proxy: "前置"
+    ca: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CA-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    cert: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CLIENT-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    key: |
+      -----BEGIN PRIVATE KEY-----
+      PLACEHOLDER-PRIVATE-KEY-NOT-REAL-DO-NOT-USE
+      -----END PRIVATE KEY-----
+
+proxy-groups:
+  - name: "前置"
+    type: select
+    use:
+      - airport
+  - name: "家宽优选"
+    type: url-test
+    proxies:
+      - "HOME-US-01"
+      - "HOME-US-02"
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+  - name: "家宽备胎"
+    type: fallback
+    proxies:
+      - "PUBLIC-VPN-SPARE-01"
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+  - name: "家宽出口"
+    type: fallback
+    proxies:
+      - "家宽优选"
+      - "家宽备胎"
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+  # 切到“前置”即失去家宽出口；重要账号密码支付永不用志愿者出口
+  - name: "总出口"
+    type: select
+    proxies:
+      - "家宽出口"
+      - "前置"
+
+rules:
+  - MATCH,总出口
