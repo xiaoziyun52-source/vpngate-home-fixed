@@ -44,7 +44,35 @@ Security properties:
 
 With --skip-openvpn-test no OpenVPN handshake is performed: TCP nodes get
 a plain TCP connect check, UDP nodes are untested, and the log/summary
-explicitly say the pool was not really tested (未实测).
+explicitly say the pool was not really tested (未实测). A TCP connect
+result is never liveness evidence (tcp_check_unreliable); in skip mode
+liveness_basis is "official-list-presence-only".
+
+Optional extras (all default off / safe):
+- --recovery-seconds N (default 60): post-switch recovery window,
+  recorded in state/report and used as the watchdog grace period.
+  The harvester does not block for it (hot reload stays hot).
+- --watchdog: evaluate group availability / config staleness from
+  the previous state (pure function watchdog_decision). A group with
+  no available node past the recovery window, or a stale config,
+  triggers re-harvest (this run); all groups dead past the stale
+  threshold triggers rollback to config.yaml.bak before harvesting.
+- --verify-exit-ip: verify the pinned entry's exit IP over HTTPS
+  only (https://api.ipify.org). The probe request must be routed
+  through the pinned entry by the deployment; any mismatch/failure
+  is fail-closed: loud ERROR log, no pinned switch, old config
+  preserved. Expected IP defaults to the pinned node's list IP
+  (--expected-exit-ip overrides).
+- --risk-scoring: optional HTTPS-only IP risk scoring for pinned/
+  pool ordering. Requires VPNGATE_RISK_API_URL (https://) and
+  VPNGATE_RISK_API_KEY; missing key / non-HTTPS is a hard error.
+  No plaintext ip-api, ever; quality stays "unknown".
+- Data-plane pool validation + no-drop hot reload: the new config
+  is validated (mihomo -t when available, else structural/YAML)
+  before an atomic replace; the previous config is kept as
+  config.yaml.bak (0600) and restored on validation/restart
+  failure. This path is reported, not end-to-end tested here
+  (data_plane.end_to_end_tested=false).
 """
 
 from __future__ import annotations
@@ -54,6 +82,7 @@ import base64
 import binascii
 import concurrent.futures
 import hashlib
+import ipaddress
 import json
 import os
 import pwd
@@ -381,6 +410,7 @@ class Candidate:
     alive: bool | None = None       # None = untested/unknown
     tested: bool = False            # True only for a real OpenVPN test
     detail: str = ""
+    risk_score: float | None = None  # only when --risk-scoring is on
 
     @property
     def key(self) -> str:
@@ -627,10 +657,12 @@ def test_tcp_one(cand: Candidate, timeout: float) -> Candidate:
             (cand.config.server, cand.config.port), timeout=min(timeout, 10.0)
         ):
             cand.alive = True
-            cand.detail = "TCP 可达（未实测 OpenVPN）"
+            cand.detail = ("TCP 连接检查阳性（不可靠，非存活证据；未实测 OpenVPN，"
+                           "tcp_check_unreliable）")
     except OSError as exc:
         cand.alive = False
-        cand.detail = f"TCP 不可达（未实测 OpenVPN）: {exc.__class__.__name__}"
+        cand.detail = (f"TCP 连接检查阴性（不可靠；未实测 OpenVPN）: "
+                       f"{exc.__class__.__name__}")
     return cand
 
 
@@ -658,10 +690,16 @@ def run_tests(
 # Ranking, pool selection, pinned decision (pure functions)
 # --------------------------------------------------------------------------
 
-def rank_key(cand: Candidate, alive_counts: dict[str, int]) -> tuple:
+def rank_key(
+    cand: Candidate, alive_counts: dict[str, int], risk_scoring: bool = False
+) -> tuple:
     alive_rank = 0 if cand.alive is True else (1 if cand.alive is None else 2)
+    # Risk only re-orders within the same liveness class (pinned/pool
+    # selection); it never overrides a proven-alive/dead verdict.
+    risk = cand.risk_score if (risk_scoring and cand.risk_score is not None) else float("inf")
     return (
         alive_rank,
+        risk,
         -alive_counts.get(cand.key, 0),
         -cand.score,
         cand.ping if cand.ping > 0 else 10**9,
@@ -684,15 +722,21 @@ def select_pool(
     min_main: int,
     skip_openvpn: bool,
     alive_counts: dict[str, int],
+    risk_scoring: bool = False,
 ) -> tuple[list[Candidate], list[Candidate]]:
-    """Return (preferred, backup). public-vpn only ever lands in backup."""
+    """Return (preferred, backup). public-vpn only ever lands in backup.
+
+    With risk_scoring, lower risk ranks first inside each liveness
+    class, so the head of the preferred pool (the pinned candidate
+    on a switch) is the lowest-risk proven node.
+    """
     main_pool = sorted(
         (c for c in candidates if not c.public_vpn and eligible(c, skip_openvpn=skip_openvpn)),
-        key=lambda c: rank_key(c, alive_counts),
+        key=lambda c: rank_key(c, alive_counts, risk_scoring),
     )
     public_pool = sorted(
         (c for c in candidates if c.public_vpn and eligible(c, skip_openvpn=skip_openvpn)),
-        key=lambda c: rank_key(c, alive_counts),
+        key=lambda c: rank_key(c, alive_counts, risk_scoring),
     )
     main_target = min(len(main_pool), top_n, max(min_main, (top_n * 2 + 2) // 3))
     main = main_pool[:main_target]
@@ -727,6 +771,275 @@ def decide_pinned(
 
 
 # --------------------------------------------------------------------------
+# Optional risk scoring (HTTPS-only, default off; same spec as build_pool)
+# --------------------------------------------------------------------------
+
+RISK_URL_ENV = "VPNGATE_RISK_API_URL"
+RISK_KEY_ENV = "VPNGATE_RISK_API_KEY"
+EXIT_IP_URL = "https://api.ipify.org?format=json"
+
+
+def validate_risk_env(env: dict | None = None) -> tuple[str, str]:
+    """Return (url, key) for --risk-scoring or raise HarvestError.
+
+    HTTPS-only, key required: no plaintext fallback, no silent skip.
+    The key value is never logged or reported by callers.
+    """
+    env = os.environ if env is None else env
+    url = (env.get(RISK_URL_ENV) or "").strip()
+    key = (env.get(RISK_KEY_ENV) or "").strip()
+    if not url:
+        raise HarvestError(
+            f"--risk-scoring requires {RISK_URL_ENV} (https:// endpoint); "
+            "refusing to fall back to any plaintext lookup"
+        )
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
+        raise HarvestError(
+            f"{RISK_URL_ENV} must be an https:// URL; plaintext risk "
+            "lookup is refused"
+        )
+    if not key:
+        raise HarvestError(
+            f"--risk-scoring requires {RISK_KEY_ENV}; refusing to run "
+            "risk scoring without a key (no silent skip)"
+        )
+    return url, key
+
+
+def _https_get_json(url: str, timeout: float, headers: dict | None = None) -> dict:
+    """HTTPS-only JSON GET with certificate verification and no
+    downgrade redirects. Shared by risk scoring and exit-IP verify."""
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise HarvestError("refusing non-HTTPS request (plaintext refused)")
+    context = ssl.create_default_context()
+    opener = urllib.request.build_opener(
+        HttpsOnlyRedirectHandler(),
+        urllib.request.HTTPSHandler(context=context),
+    )
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (compatible; vpngate-home-harvest/1.0)",
+            **(headers or {}),
+        },
+    )
+    with opener.open(request, timeout=timeout) as response:
+        if urllib.parse.urlsplit(response.geturl()).scheme != "https":
+            raise HarvestError("response was not HTTPS; refusing")
+        data = response.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise HarvestError("response too large")
+    parsed = json.loads(data.decode("utf-8", errors="strict"))
+    if not isinstance(parsed, dict):
+        raise HarvestError("endpoint did not return a JSON object")
+    return parsed
+
+
+def apply_risk_scores(
+    candidates: list[Candidate],
+    url: str,
+    key: str,
+    timeout: float = 5.0,
+    fetch_fn=None,
+) -> None:
+    """Fill cand.risk_score (unique IPs cached). Any failure raises:
+    scoring was explicitly requested, so it must not silently
+    degrade. fetch_fn(url, key, timeout) -> dict is injectable."""
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise HarvestError("risk endpoint must be HTTPS; plaintext refused")
+    if not key:
+        raise HarvestError("risk scoring requires a key; refusing silent skip")
+
+    def default_fetch(query_url: str, api_key: str, fetch_timeout: float) -> dict:
+        return _https_get_json(
+            query_url, fetch_timeout, {"Authorization": f"Bearer {api_key}"}
+        )
+
+    fetch = fetch_fn or default_fetch
+    cache: dict[str, float] = {}
+
+    def score_for(ip: str) -> float:
+        if ip in cache:
+            return cache[ip]
+        if "{ip}" in url:
+            query_url = url.replace("{ip}", urllib.parse.quote(ip, safe=""))
+        else:
+            sep = "&" if "?" in url else "?"
+            query_url = f"{url}{sep}ip={urllib.parse.quote(ip, safe='')}"
+        try:
+            payload = fetch(query_url, key, timeout)
+        except HarvestError:
+            raise
+        except Exception as exc:
+            raise HarvestError(f"risk scoring request failed: {exc}") from exc
+        value = None
+        for field_name in ("risk_score", "risk", "fraud_score", "score"):
+            if isinstance(payload, dict) and payload.get(field_name) is not None:
+                value = payload[field_name]
+                break
+        try:
+            score = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise HarvestError(
+                "risk endpoint response has no numeric "
+                "risk_score/risk/fraud_score/score field"
+            ) from exc
+        cache[ip] = score
+        return score
+
+    ips = sorted({c.ip for c in candidates if c.ip})
+    if ips:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+            list(executor.map(score_for, ips))
+    for cand in candidates:
+        cand.risk_score = cache.get(cand.ip) if cand.ip else None
+
+
+# --------------------------------------------------------------------------
+# Watchdog (pure decision function; runtime wiring in harvest())
+# --------------------------------------------------------------------------
+
+def watchdog_decision(
+    *,
+    now: float,
+    last_config_update: float | None,
+    group_last_available: dict[str, float | None],
+    recovery_seconds: float = 60,
+    stale_after_seconds: float = 3600,
+) -> dict:
+    """Decide none / reharvest / rollback from group availability.
+
+    - A group whose last available node is older than the recovery
+      window (or never available) is "stuck": re-harvest.
+    - A config older than stale_after_seconds is stale: re-harvest.
+    - ALL groups stuck past stale_after_seconds means the running
+      config itself is presumed bad: roll back to the previous
+      config first, then re-harvest.
+    Pure and offline-testable; timestamps are epoch seconds.
+    """
+    reasons: list[str] = []
+    stuck: list[str] = []
+    long_dead: list[str] = []
+    for group, last_ok in sorted(group_last_available.items()):
+        if last_ok is None:
+            stuck.append(group)
+            reasons.append(f"group {group} has no recorded available node")
+            continue
+        age = now - last_ok
+        if age > stale_after_seconds:
+            long_dead.append(group)
+            stuck.append(group)
+            reasons.append(
+                f"group {group} no available node for {age:.0f}s "
+                f"(> stale {stale_after_seconds:.0f}s)"
+            )
+        elif age > recovery_seconds:
+            stuck.append(group)
+            reasons.append(
+                f"group {group} no available node for {age:.0f}s "
+                f"(> recovery window {recovery_seconds:.0f}s)"
+            )
+    config_stale = (
+        last_config_update is None or (now - last_config_update) > stale_after_seconds
+    )
+    if config_stale:
+        reasons.append("config missing or stale (not updated within "
+                       f"{stale_after_seconds:.0f}s)")
+    if group_last_available and len(long_dead) == len(group_last_available):
+        action = "rollback"
+    elif stuck or config_stale:
+        action = "reharvest"
+    else:
+        action = "none"
+        reasons = []
+    return {
+        "action": action,
+        "stuck_groups": stuck,
+        "config_stale": config_stale,
+        "reasons": reasons,
+        "recovery_seconds": recovery_seconds,
+        "stale_after_seconds": stale_after_seconds,
+    }
+
+
+def _iso_to_epoch(value: object) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except ValueError:
+        return None
+
+
+# --------------------------------------------------------------------------
+# Pinned exit-IP verification (HTTPS-only, fail-closed)
+# --------------------------------------------------------------------------
+
+def fetch_exit_ip(
+    timeout: float = 10.0, url: str = EXIT_IP_URL, fetch_fn=None
+) -> str:
+    """Fetch the observed exit IP over HTTPS only.
+
+    The caller/deployment must route this request through the pinned
+    entry; this function only guarantees transport safety (HTTPS,
+    certificate verification, no downgrade). fetch_fn(url, timeout)
+    -> dict is injectable for offline tests.
+    """
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise HarvestError("exit-IP check must be HTTPS; plaintext refused")
+    if fetch_fn is not None:
+        payload = fetch_fn(url, timeout)
+    else:
+        payload = _https_get_json(url, timeout)
+    observed = str(payload.get("ip", "")).strip() if isinstance(payload, dict) else ""
+    try:
+        return str(ipaddress.ip_address(observed))
+    except ValueError as exc:
+        raise HarvestError("exit-IP endpoint returned no valid IP") from exc
+
+
+def verify_pinned_exit_ip(
+    expected_ip: str,
+    timeout: float = 10.0,
+    url: str = EXIT_IP_URL,
+    fetch_fn=None,
+) -> dict:
+    """Fail-closed verdict dict; never raises for probe failures.
+
+    ok=True only when the HTTPS-observed exit IP equals the expected
+    pinned IP. Any error/mismatch -> ok=False, action=
+    "reject_no_switch" (caller keeps the old pinned node/config and
+    logs loudly)."""
+    try:
+        observed = fetch_exit_ip(timeout=timeout, url=url, fetch_fn=fetch_fn)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "action": "reject_no_switch",
+            "expected_ip": expected_ip,
+            "observed_ip": None,
+            "detail": f"exit-IP probe failed: {exc}",
+        }
+    if observed != expected_ip:
+        return {
+            "ok": False,
+            "action": "reject_no_switch",
+            "expected_ip": expected_ip,
+            "observed_ip": observed,
+            "detail": "observed exit IP does not match pinned node IP",
+        }
+    return {
+        "ok": True,
+        "action": "keep",
+        "expected_ip": expected_ip,
+        "observed_ip": observed,
+        "detail": "exit IP matches pinned node",
+    }
+
+
+# --------------------------------------------------------------------------
 # State
 # --------------------------------------------------------------------------
 
@@ -752,6 +1065,11 @@ def build_state(
     candidates: list[Candidate],
     country: str,
     pinned_record: dict | None,
+    *,
+    recovery_seconds: float = 60,
+    watchdog: dict | None = None,
+    verify_exit_ip: dict | None = None,
+    risk_scoring: bool = False,
 ) -> dict:
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     nodes: dict[str, dict] = {}
@@ -796,6 +1114,13 @@ def build_state(
         "country": country,
         "updated_at": now,
         "quality": "unknown",
+        "recovery_seconds": recovery_seconds,
+        "watchdog": watchdog if watchdog is not None else old.get("watchdog"),
+        "verify_exit_ip": (
+            verify_exit_ip if verify_exit_ip is not None
+            else old.get("verify_exit_ip")
+        ),
+        "risk_scoring": "enabled" if risk_scoring else "disabled",
         "pinned": pinned_record,
         "nodes": nodes,
     }
@@ -1211,6 +1536,125 @@ def self_test() -> None:
     drop = drop_privilege_ids() if os.geteuid() == 0 else None
     if os.geteuid() == 0:
         assert drop is not None and drop[0] != 0, "root must drop to nobody"
+    # Watchdog pure function: healthy / stuck group / stale config /
+    # all groups long-dead -> rollback.
+    now = 1_000_000.0
+    healthy = watchdog_decision(
+        now=now, last_config_update=now - 10,
+        group_last_available={GROUP_MAIN: now - 10, GROUP_BACKUP: now - 20},
+        recovery_seconds=60, stale_after_seconds=3600,
+    )
+    assert healthy["action"] == "none" and healthy["reasons"] == [], healthy
+    stuck = watchdog_decision(
+        now=now, last_config_update=now - 10,
+        group_last_available={GROUP_MAIN: now - 600, GROUP_BACKUP: now - 10},
+        recovery_seconds=60, stale_after_seconds=3600,
+    )
+    assert stuck["action"] == "reharvest" and stuck["stuck_groups"] == [GROUP_MAIN], stuck
+    grace = watchdog_decision(
+        now=now, last_config_update=now - 10,
+        group_last_available={GROUP_MAIN: now - 30, GROUP_BACKUP: now - 10},
+        recovery_seconds=60, stale_after_seconds=3600,
+    )
+    assert grace["action"] == "none", "recovery window is a grace period"
+    stale_cfg = watchdog_decision(
+        now=now, last_config_update=now - 7200,
+        group_last_available={GROUP_MAIN: now - 10, GROUP_BACKUP: now - 10},
+        recovery_seconds=60, stale_after_seconds=3600,
+    )
+    assert stale_cfg["action"] == "reharvest" and stale_cfg["config_stale"], stale_cfg
+    dead = watchdog_decision(
+        now=now, last_config_update=now - 10,
+        group_last_available={GROUP_MAIN: now - 7200, GROUP_BACKUP: None},
+        recovery_seconds=60, stale_after_seconds=3600,
+    )
+    # GROUP_BACKUP never-available counts stuck but not long-dead, so
+    # this is reharvest; both long-dead is rollback.
+    assert dead["action"] == "reharvest", dead
+    rollback = watchdog_decision(
+        now=now, last_config_update=now - 10,
+        group_last_available={GROUP_MAIN: now - 7200, GROUP_BACKUP: now - 9000},
+        recovery_seconds=60, stale_after_seconds=3600,
+    )
+    assert rollback["action"] == "rollback", rollback
+
+    # Exit-IP verification: mock probe, fail-closed on mismatch,
+    # probe failure, and plaintext URL refusal. No network.
+    ok = verify_pinned_exit_ip(
+        "203.0.113.7", fetch_fn=lambda url, timeout: {"ip": "203.0.113.7"}
+    )
+    assert ok["ok"] and ok["action"] == "keep", ok
+    mismatch = verify_pinned_exit_ip(
+        "203.0.113.7", fetch_fn=lambda url, timeout: {"ip": "198.51.100.9"}
+    )
+    assert not mismatch["ok"] and mismatch["action"] == "reject_no_switch", mismatch
+
+    def boom(url: str, timeout: float) -> dict:
+        raise OSError("probe unreachable")
+
+    failed = verify_pinned_exit_ip("203.0.113.7", fetch_fn=boom)
+    assert not failed["ok"] and failed["action"] == "reject_no_switch", failed
+    plain = verify_pinned_exit_ip(
+        "203.0.113.7", url="http://api.ipify.org?format=json",
+        fetch_fn=lambda url, timeout: {"ip": "203.0.113.7"},
+    )
+    assert not plain["ok"], "plaintext exit-IP probe must be refused"
+
+    # Risk scoring: env validation + mock scoring + pinned ordering.
+    for env in (
+        {},
+        {RISK_URL_ENV: "https://risk.example/check"},
+        {RISK_URL_ENV: "http://risk.example/check", RISK_KEY_ENV: "k"},
+    ):
+        try:
+            validate_risk_env(env)
+        except HarvestError:
+            pass
+        else:
+            raise AssertionError(f"validate_risk_env must reject {sorted(env)}")
+    risk_cands = [fake("risky", "203.0.113.10", 1000), fake("clean", "203.0.113.11", 100)]
+    apply_risk_scores(
+        risk_cands, "https://risk.example/check", "test-key",
+        fetch_fn=lambda url, key, timeout: {
+            "risk_score": 90 if "203.0.113.10" in url else 5
+        },
+    )
+    assert risk_cands[0].risk_score == 90 and risk_cands[1].risk_score == 5
+    risk_main, _risk_backup = select_pool(
+        risk_cands, top_n=2, min_main=1, skip_openvpn=False,
+        alive_counts={}, risk_scoring=True,
+    )
+    assert risk_main[0].hostname == "clean", "lowest risk heads pinned candidates"
+    plain_main, _b = select_pool(
+        risk_cands, top_n=2, min_main=1, skip_openvpn=False, alive_counts={}
+    )
+    assert plain_main[0].hostname == "risky", "without scoring, score order stands"
+    try:
+        apply_risk_scores(risk_cands, "http://risk.example/check", "k",
+                          fetch_fn=lambda url, key, timeout: {"risk_score": 1})
+    except HarvestError:
+        pass
+    else:
+        raise AssertionError("plaintext risk endpoint must be refused")
+
+    # CLI defaults / state fields: recovery window + watchdog state.
+    parser = build_parser()
+    parsed_args = parser.parse_args(["--self-test"])
+    assert parsed_args.recovery_seconds == 60
+    assert parsed_args.watchdog is False and parsed_args.verify_exit_ip is False
+    assert parsed_args.risk_scoring is False
+    state_doc = build_state(
+        {}, cands, "US", {"key": main[0].key},
+        recovery_seconds=120,
+        watchdog={"enabled": True, "group_last_available": {GROUP_MAIN: "x"}},
+        verify_exit_ip=ok, risk_scoring=True,
+    )
+    assert state_doc["recovery_seconds"] == 120
+    assert state_doc["watchdog"]["enabled"] is True
+    assert state_doc["verify_exit_ip"]["ok"] is True
+    assert state_doc["risk_scoring"] == "enabled"
+    assert state_doc["quality"] == "unknown"
+
     print("self-test: OK")
 
 
@@ -1236,6 +1680,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ss-password", help="automatic entry password (default: reuse/generate)")
     parser.add_argument("--pin-password", help="pinned entry password (default: reuse/generate)")
     parser.add_argument("--no-restart", action="store_true", help="write config but do not restart service")
+    parser.add_argument("--recovery-seconds", type=float, default=60,
+                        help="post-switch recovery window recorded in state/report "
+                        "and used as watchdog grace (default 60; harvester does not block)")
+    parser.add_argument("--watchdog", action="store_true",
+                        help="evaluate stuck groups / stale config from previous state; "
+                        "re-harvest, or roll back to config.yaml.bak if all groups long-dead")
+    parser.add_argument("--watchdog-stale-seconds", type=float, default=3600,
+                        help="watchdog staleness threshold seconds (default 3600)")
+    parser.add_argument("--verify-exit-ip", action="store_true",
+                        help="verify pinned exit IP over HTTPS only "
+                        "(https://api.ipify.org; probe must be routed through the "
+                        "pinned entry); failure is fail-closed, no pinned switch")
+    parser.add_argument("--expected-exit-ip", default=None,
+                        help="expected pinned exit IP (default: pinned node's list IP)")
+    parser.add_argument("--verify-timeout", type=float, default=10.0,
+                        help="exit-IP probe timeout seconds (default 10)")
+    parser.add_argument("--risk-scoring", action="store_true",
+                        help="optional HTTPS-only IP risk scoring for pinned/pool "
+                        f"ordering (default off); requires {RISK_URL_ENV} (https://) "
+                        f"and {RISK_KEY_ENV}")
+    parser.add_argument("--risk-timeout", type=float, default=5.0,
+                        help="risk endpoint timeout seconds (default 5)")
     parser.add_argument("--skip-openvpn-test", action="store_true",
                         help="TCP connect check only; pool is NOT really tested (未实测)")
     parser.add_argument("--self-test", action="store_true", help="run pure-function self-tests and exit")
@@ -1263,6 +1729,19 @@ def validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         parser.error("--test-timeout must be 3-120 seconds")
     if not SERVICE_RE.match(args.service):
         parser.error("--service contains invalid characters")
+    if not 0 <= args.recovery_seconds <= 3600:
+        parser.error("--recovery-seconds must be 0-3600")
+    if not 60 <= args.watchdog_stale_seconds <= 7 * 86400:
+        parser.error("--watchdog-stale-seconds must be 60 to 7 days")
+    if not 0.1 <= args.verify_timeout <= 60:
+        parser.error("--verify-timeout must be 0.1-60 seconds")
+    if not 0.1 <= args.risk_timeout <= 60:
+        parser.error("--risk-timeout must be 0.1-60 seconds")
+    if args.expected_exit_ip:
+        try:
+            args.expected_exit_ip = str(ipaddress.ip_address(args.expected_exit_ip))
+        except ValueError:
+            parser.error("--expected-exit-ip must be a valid IP address")
 
 
 def harvest(args: argparse.Namespace) -> dict:
@@ -1291,6 +1770,56 @@ def harvest(args: argparse.Namespace) -> dict:
     state = load_state(state_path)
     old_pinned = state.get("pinned") if isinstance(state.get("pinned"), dict) else None
     old_pinned_key = (old_pinned or {}).get("key")
+
+    recovery_seconds = float(getattr(args, "recovery_seconds", 60) or 0)
+    risk_enabled = bool(getattr(args, "risk_scoring", False))
+    risk_url = risk_key = None
+    if risk_enabled:
+        # Fail fast, before fetching or touching the running config.
+        risk_url, risk_key = validate_risk_env()
+    verify_result: dict | None = None
+    watchdog_state: dict | None = (
+        state.get("watchdog") if isinstance(state.get("watchdog"), dict) else None
+    )
+    watchdog_decision_result: dict | None = None
+    if getattr(args, "watchdog", False):
+        prev = watchdog_state or {}
+        prev_groups = prev.get("group_last_available") or {}
+        group_epochs = {
+            group: _iso_to_epoch(prev_groups.get(group))
+            for group in (GROUP_MAIN, GROUP_BACKUP)
+        }
+        last_update = _iso_to_epoch(prev.get("config_updated_at"))
+        if last_update is None and config_path.exists():
+            last_update = config_path.stat().st_mtime
+        watchdog_decision_result = watchdog_decision(
+            now=time.time(),
+            last_config_update=last_update,
+            group_last_available=group_epochs,
+            recovery_seconds=recovery_seconds,
+            stale_after_seconds=float(getattr(args, "watchdog_stale_seconds", 3600)),
+        )
+        logger.log(f"WATCHDOG decision={watchdog_decision_result['action']} "
+                   f"reasons={watchdog_decision_result['reasons']}")
+        if watchdog_decision_result["action"] == "rollback":
+            backup_path = workdir / "config.yaml.bak"
+            if backup_path.exists():
+                atomic_write(
+                    config_path,
+                    backup_path.read_text(encoding="utf-8", errors="replace"),
+                )
+                logger.log("ERROR: WATCHDOG ROLLBACK restored config.yaml.bak "
+                           "(all groups long-dead); re-harvesting next")
+                if not args.no_restart:
+                    systemctl = shutil.which("systemctl")
+                    if systemctl:
+                        subprocess.run(
+                            [systemctl, "restart", args.service],
+                            capture_output=True, text=True, timeout=60,
+                        )
+            else:
+                logger.log("ERROR: WATCHDOG wants rollback but config.yaml.bak "
+                           "does not exist; proceeding with re-harvest only")
 
     logger.log(f"fetching VPN Gate list over HTTPS (country={args.country})")
     try:
@@ -1350,16 +1879,30 @@ def harvest(args: argparse.Namespace) -> dict:
         try:
             atomic_write(
                 state_path,
-                json.dumps(build_state(state, candidates, args.country, old_pinned),
-                           ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                json.dumps(build_state(
+                    state, candidates, args.country, old_pinned,
+                    recovery_seconds=recovery_seconds,
+                    watchdog=watchdog_state,
+                    verify_exit_ip=verify_result,
+                    risk_scoring=risk_enabled,
+                ), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             )
         except OSError as exc:
             logger.log(f"warning: cannot write state file: {exc}")
 
     try:
+        if risk_enabled:
+            assert risk_url is not None and risk_key is not None
+            apply_risk_scores(
+                shortlist, risk_url, risk_key,
+                timeout=float(getattr(args, "risk_timeout", 5.0)),
+            )
+            logger.log("risk scoring applied to shortlist (ordering only; "
+                       "quality stays unknown)")
         main, backup = select_pool(
             candidates, top_n=args.top_n, min_main=args.min_main,
             skip_openvpn=args.skip_openvpn_test, alive_counts=alive_counts,
+            risk_scoring=risk_enabled,
         )
         if not main:
             raise HarvestError(
@@ -1398,6 +1941,31 @@ def harvest(args: argparse.Namespace) -> dict:
 
         ss_password = resolve_password(workdir / "sspass.txt", args.ss_password, logger)
         pin_password = resolve_password(workdir / "sspass-pinned.txt", args.pin_password, logger)
+        if switched:
+            logger.log(f"pinned recovery window: {recovery_seconds:.0f}s "
+                       "(recorded; hot reload does not block)")
+        if getattr(args, "verify_exit_ip", False):
+            expected_ip = getattr(args, "expected_exit_ip", None) or pinned.ip
+            verify_result = verify_pinned_exit_ip(
+                expected_ip,
+                timeout=float(getattr(args, "verify_timeout", 10.0)),
+            )
+            if not verify_result["ok"]:
+                logger.log(
+                    "ERROR: EXIT-IP VERIFY FAILED "
+                    f"expected={expected_ip} "
+                    f"observed={verify_result['observed_ip']} "
+                    f"detail={verify_result['detail']}; "
+                    "FAIL-CLOSED: PINNED NOT SWITCHED, OLD CONFIG PRESERVED"
+                )
+                raise HarvestError(
+                    "exit-IP verification failed (fail-closed): "
+                    f"{verify_result['detail']}; pinned not switched, "
+                    "old config preserved"
+                )
+            logger.log(f"exit-IP verified: {verify_result['observed_ip']} "
+                       "matches pinned node")
+
         config_text = render_gateway_config(
             country=args.country, main=main, backup=backup, pinned=pinned,
             ss_port=args.ss_port, pin_port=args.pin_port,
@@ -1409,7 +1977,16 @@ def harvest(args: argparse.Namespace) -> dict:
             method += " + mihomo -t"
         logger.log(f"new config validated ({method}); pool main={len(main)} backup={len(backup)}")
 
+        # Data-plane hot reload: validate first (above), keep the
+        # previous config as config.yaml.bak (0600), then atomically
+        # replace. Any failure below rolls back to the previous
+        # config. Not end-to-end tested in this environment.
         old_config = config_path.read_bytes() if config_path.exists() else None
+        if old_config is not None:
+            atomic_write(
+                workdir / "config.yaml.bak",
+                old_config.decode("utf-8", errors="replace"),
+            )
         atomic_write(config_path, config_text)
         restarted = False
         if args.no_restart:
@@ -1453,10 +2030,33 @@ def harvest(args: argparse.Namespace) -> dict:
     atomic_write(client_pinned_path, render_client_config(
         label=f"{args.country}家宽钉死入口", public_host=args.public_host,
         port=args.pin_port, password=pin_password))
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    prev_groups = (watchdog_state or {}).get("group_last_available") or {}
+
+    def group_available(pool: list[Candidate]) -> bool:
+        if args.skip_openvpn_test:
+            return bool(pool)  # presence only; TCP check unreliable
+        return any(c.alive is True for c in pool)
+
+    watchdog_state = {
+        "enabled": bool(getattr(args, "watchdog", False)),
+        "last_decision": watchdog_decision_result,
+        "group_last_available": {
+            GROUP_MAIN: now_iso if group_available(main) else prev_groups.get(GROUP_MAIN),
+            GROUP_BACKUP: now_iso if group_available(backup) else prev_groups.get(GROUP_BACKUP),
+        },
+        "config_updated_at": now_iso,
+        "recovery_seconds": recovery_seconds,
+    }
     atomic_write(
         state_path,
-        json.dumps(build_state(state, candidates, args.country, pinned_record),
-                   ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        json.dumps(build_state(
+            state, candidates, args.country, pinned_record,
+            recovery_seconds=recovery_seconds,
+            watchdog=watchdog_state,
+            verify_exit_ip=verify_result,
+            risk_scoring=risk_enabled,
+        ), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
     )
     logger.log(f"done: main={len(main)} backup={len(backup)} pinned={pinned.key} "
                f"restarted={restarted} quality=unknown"
@@ -1478,10 +2078,34 @@ def harvest(args: argparse.Namespace) -> dict:
             "switched": switched, "reason": reason or None,
         },
         "quality": "unknown",
+        "liveness_basis": (
+            "official-list-presence-only" if args.skip_openvpn_test
+            else "openvpn-handshake"
+        ),
+        "tcp_check_unreliable": bool(args.skip_openvpn_test),
+        "recovery_seconds": recovery_seconds,
+        "watchdog": {
+            "enabled": bool(getattr(args, "watchdog", False)),
+            "decision": watchdog_decision_result,
+            "state": watchdog_state,
+        },
+        "verify_exit_ip": verify_result or {"enabled": False},
+        "risk_scoring": "enabled" if risk_enabled else "disabled",
+        "pinned_risk_score": pinned.risk_score if risk_enabled else None,
+        "data_plane": {
+            "validation": method,
+            "atomic_replace": True,
+            "rollback_on_failure": True,
+            "backup_config": str(workdir / "config.yaml.bak"),
+            "end_to_end_tested": False,
+            "note": "validated-then-atomic-replace with rollback; "
+                    "hot reload not end-to-end tested here (未端到端实测)",
+        },
         "validation": method,
         "restarted": restarted,
         "files": {
             "config": str(config_path),
+            "config_backup": str(workdir / "config.yaml.bak"),
             "client": str(client_path),
             "client_pinned": str(client_pinned_path),
             "state": str(state_path),

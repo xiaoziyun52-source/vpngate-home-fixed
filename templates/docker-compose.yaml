@@ -1,0 +1,86 @@
+# vpngate-home Docker Compose 模板（clean-room，未端到端实测）
+#
+# 用法（在 skill 包根目录）：
+#   mkdir -p data && chmod 700 data
+#   # 把 report.json / config.yaml 放进 ./data（含凭据文件 chmod 600）
+#   printf 'CONSOLE_TOKEN=%s\n' 'REPLACE_WITH_YOUR_TOKEN' > secrets.env
+#   chmod 600 secrets.env        # 凭据文件必须 0600，不要入库
+#   docker compose -f templates/docker-compose.yaml up -d --build
+#   # 打开 http://127.0.0.1:8787/?token=<secrets.env 里的 token>
+#
+# 说明与风险：
+# - 控制台端口只绑宿主机 127.0.0.1；改成 0.0.0.0 等于把带 token 的
+#   只读页面暴露到局域网/公网，不要这样做。远程查看请走 SSH 隧道。
+# - 本 compose 只跑只读控制台镜像（无 Mihomo/openvpn 数据面）。
+#   SS 网关入口如需容器化，须另加校验过 SHA256 的 Mihomo 镜像/二进制
+#   并单独评估暴露风险：SS 入口对公网开放 = 知道密码即可借你的
+#   家宽出口，必须强密码 + 防火墙来源限制。下方注释掉的 ports 示例
+#   不要无脑取消注释。
+# - 钉死入口 fail-closed：钉死节点判死前不漂移、不回落 DIRECT；
+#   断了就是断了，这是防泄漏设计，不是故障自动恢复承诺。
+# - restart: unless-stopped 只保证控制台进程拉起，不保证节点可用；
+#   志愿者节点随时下线，出口可用性以 harvest 保鲜 + 实测为准。
+
+services:
+  gateway:
+    build:
+      context: ..
+      dockerfile: templates/Dockerfile.gateway
+    image: vpngate-home:local
+    container_name: vpngate-home-console
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      # 0600 凭据文件（CONSOLE_TOKEN=...，可选 CLASH_SECRET=...）。
+      # compose 无法替你强制文件权限：宿主机上先 chmod 600。
+      - ../secrets.env
+    environment:
+      # 可选：同机 Mihomo API（只读 /version）。容器内 127.0.0.1 指
+      # 容器自身；连宿主机 Mihomo 需改网络模式并重新评估暴露面，
+      # 默认不连，控制台只读展示报告数据。
+      CLASH_SECRET: "${CLASH_SECRET:-}"
+    ports:
+      # 仅本机。不要改成 "8787:8787"（那会绑 0.0.0.0）。
+      - "127.0.0.1:8787:8787"
+      # SS 网关入口示例（默认注释；本镜像无 Mihomo，取消注释也不会
+      # 有服务监听。真正部署数据面前先读上方风险说明）：
+      # - "443:443"
+      # - "2053:2053"
+    volumes:
+      # 数据卷：report.json / config.yaml。只读挂载；含凭据的
+      # config.yaml 在宿主机上应为 0600。需要 harvest 回写配置的
+      # 部署不要用 :ro，也不要与控制台共用可写卷而不做权限隔离。
+      - ../data:/data:ro
+    command:
+      - python3
+      - scripts/console.py
+      - --host
+      - "127.0.0.1"
+      - --port
+      - "8787"
+      - --report
+      - /data/report.json
+      - --config
+      - /data/config.yaml
+    healthcheck:
+      # 占位健康检查：无 token 应得 403（进程活着且鉴权生效）。
+      # 不证明节点/出口可用。未实测。
+      test:
+        - CMD
+        - python3
+        - -c
+        - >-
+          import urllib.request, urllib.error, sys;
+          req = urllib.request.Request('http://127.0.0.1:8787/');
+          exec("try:\n urllib.request.urlopen(req, timeout=3); sys.exit(1)\nexcept urllib.error.HTTPError as e:\n sys.exit(0 if e.code == 403 else 1)")
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

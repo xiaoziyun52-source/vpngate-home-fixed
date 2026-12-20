@@ -23,6 +23,16 @@ SOFTWARE.
 ---
 
 Notice: This project is an independent clean-room rewrite based on functional
-descriptions of similar setups. It is not affiliated with VPN Gate or with any
-pre-existing project of a similar kind, and it contains no node data,
-subscriptions, or credentials.
+descriptions of similar setups (v1: four deployment forms, 2026-12-11; v2:
+five forms including a Docker gateway, multi-country pools, and optional
+features, 2026-12-20). All documentation, templates, and code in this
+repository are original works written for this project; no text, template, or
+code was copied from any pre-existing project. It is not affiliated with
+VPN Gate or with any pre-existing project of a similar kind. Apart from the
+dated public-list snapshot examples under examples/ (placeholder
+subscriptions; the certificates/client keys inside are the public client
+credentials VPN Gate publishes for volunteer nodes), it contains no node
+data, subscriptions, tokens, or private credentials. Node data is fetched
+by the user at runtime from the public list over HTTPS. Volunteer nodes are
+provided by third parties and may become unreachable at any time; no
+availability, speed, or exit-IP property is guaranteed.

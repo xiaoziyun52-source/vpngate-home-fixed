@@ -1,0 +1,56 @@
+# vpngate-home 网关/控制台镜像（clean-room 模板，未端到端实测）
+#
+# 定位：只打包本 skill 的 scripts/ + templates/（纯标准库 Python，
+# 无 pip 依赖），默认以只读控制台方式运行。镜像内不含 Mihomo /
+# openvpn 二进制，也不含任何真实凭据；网关数据面（Mihomo SS 入口）
+# 需另行以校验过 SHA256 的二进制部署，见 scripts/install.sh 与
+# templates/docker-compose.yaml 的注释。不要把本镜像当作已验证的
+# 一键网关：构建与运行均未在真实小机上实测。
+#
+# 构建（在 skill 包根目录）：
+#   docker build -f templates/Dockerfile.gateway -t vpngate-home .
+# 运行（控制台只绑容器内 127.0.0.1，宿主机映射也只绑 127.0.0.1）：
+#   docker run --rm -p 127.0.0.1:8787:8787 \
+#     -e CONSOLE_TOKEN=REPLACE_WITH_YOUR_TOKEN \
+#     -v "$PWD/data:/data:ro" vpngate-home
+# CONSOLE_TOKEN 不设时控制台自动生成并打印到容器日志（日志即含
+# token，生产环境请显式设置并保护日志）。
+
+FROM python:3.12-slim
+
+# 非 root 运行；固定 uid 便于宿主机数据卷权限对齐。
+RUN groupadd --gid 10001 vpngate \
+ && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin vpngate \
+ && mkdir -p /opt/vpngate-home /data \
+ && chown -R vpngate:vpngate /opt/vpngate-home /data
+
+WORKDIR /opt/vpngate-home
+
+# 只复制脚本与模板（不复制 examples/、账号文件或任何凭据）。
+COPY --chown=vpngate:vpngate scripts/ ./scripts/
+COPY --chown=vpngate:vpngate templates/ ./templates/
+
+USER vpngate
+
+# 数据卷：report.json / config.yaml / secrets.env 由宿主机放入。
+# 含凭据文件在宿主机上应为 0600 且属主与容器 uid 对齐；只读挂载优先。
+VOLUME ["/data"]
+
+# 仅控制台端口。SS 网关端口（默认 443/2053，见 harvest.py）不在此
+# 镜像内提供；如另行部署 Mihomo，暴露 SS 入口等于把家宽出口开放给
+# 知道密码的任何人，必须强密码 + 防火墙/来源限制，钉死入口
+# fail-closed 不等于防滥用。
+EXPOSE 8787
+
+# 健康检查占位：无 token 访问控制台应返回 403，说明进程在监听且
+# 鉴权生效。只证明控制台活着，不证明节点/出口可用（未实测）。
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD python3 -c "import urllib.request,urllib.error,sys; \
+req=urllib.request.Request('http://127.0.0.1:8787/'); \
+exec(\"try:\\n urllib.request.urlopen(req,timeout=3); sys.exit(1)\\nexcept urllib.error.HTTPError as e:\\n sys.exit(0 if e.code==403 else 1)\")"
+
+# 默认只读控制台：绑 127.0.0.1（console.py 拒绝非 loopback 绑定；
+# 容器内 127.0.0.1 + 宿主机 127.0.0.1 端口映射 = 仅本机可达）。
+# /data/report.json 不存在时控制台显示空状态，不崩溃。
+CMD ["python3", "scripts/console.py", "--host", "127.0.0.1", "--port", "8787", \
+     "--report", "/data/report.json", "--config", "/data/config.yaml"]

@@ -1,0 +1,61 @@
+# 移动端前置（front）精简模板（clean-room，未实测）
+#
+# 用途：手机直连志愿者节点受限时，先经前置节点拨号再到家宽出口。
+# 本模板只给「前置」组的结构：把你的机场订阅/自建前置填进来，
+# 再与 build_pool.py 生成的合并配置（dialer-proxy: 前置）或
+# scripts/build_mobile.py 的精简输出拼接使用。单独导入本文件
+# 只有前置、没有家宽出口，不要误当完整配置。
+#
+# 占位符全部替换后再用；含凭据文件不要入库/外传。未实测。
+# 注意：WebSocket 类前置只能承载 TCP，OpenVPN 节点须为 TCP
+# （build_pool.py 的 worker 形态会强制 --tcp-only，同理适用于此）。
+
+mode: rule
+log-level: info
+ipv6: false
+unified-delay: true
+
+# 方式 A：机场订阅作为前置（推荐，节点池自动更新）
+proxy-providers:
+  airport-front:
+    type: http
+    # 占位符：替换为你自己的订阅 URL（秘密，不要入库）
+    url: "__YOUR_AIRPORT_SUBSCRIPTION_URL__"
+    interval: 3600
+    path: ./providers/airport-front.yaml
+    health-check:
+      enable: true
+      url: "https://www.gstatic.com/generate_204"
+      interval: 300
+
+proxies:
+  # 方式 B：自建前置节点示例（VLESS/WS/TLS，占位符，不可直接用）
+  - name: "FRONT-SELF"
+    type: vless
+    server: __FRONT_DOMAIN__
+    port: 443
+    uuid: "__FRONT_UUID__"
+    network: ws
+    tls: true
+    servername: __FRONT_DOMAIN__
+    ws-opts:
+      path: "/__FRONT_WS_PATH__"
+      headers:
+        Host: __FRONT_DOMAIN__
+
+proxy-groups:
+  # 前置组：家宽节点的 dialer-proxy 指向这里。
+  # 不放 DIRECT：前置全挂时 fail-closed，不静默直连志愿者节点
+  # 或目标站（避免暴露真实 IP）。只用一种方式时删掉另一项。
+  - name: "前置"
+    type: url-test
+    url: "https://www.gstatic.com/generate_204"
+    interval: 300
+    tolerance: 100
+    use:
+      - airport-front
+    proxies:
+      - "FRONT-SELF"
+
+# 无 rules：本模板是拼接件。完整配置的 rules 见合并配置 /
+# gateway-mobile.yaml。

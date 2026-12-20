@@ -1,0 +1,66 @@
+# 移动端 -> 境外小机网关 精简入口模板（clean-room，未实测）
+#
+# 用途：手机 Mihomo 系客户端只连小机网关的两个 SS 入口，不直连
+# 志愿者节点。自动入口由网关侧 harvest 保鲜切换；钉死入口直指
+# 单个钉死节点，fail-closed：钉死节点死了就断，不回落 DIRECT、
+# 不自动漂移到别的节点（防 IP 漂移/泄漏）。
+#
+# 使用前替换全部占位符：
+#   __GATEWAY_HOST__      小机公网域名/IP
+#   __SS_AUTO_PASSWORD__  网关自动入口密码（与网关 secrets 一致）
+#   __SS_PIN_PASSWORD__   网关钉死入口密码
+# 端口与 harvest.py 默认一致：自动 443 / 钉死 2053，按你的部署改。
+# 本文件含密码：不要入库/外传。未在真机客户端实测，导入后先测
+# 出口 IP 再依赖。由网关/合并配置生成精简版也可用
+# scripts/build_mobile.py。
+
+mode: rule
+log-level: info
+ipv6: false
+unified-delay: true
+
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+  default-nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
+  # DNS 经家宽出口解析，避免本地 DNS 泄漏真实位置
+  nameserver:
+    - "https://cloudflare-dns.com/dns-query#家宽出口"
+    - "https://dns.google/dns-query#家宽出口"
+
+proxies:
+  - name: "网关-自动"
+    type: shadowsocks
+    server: __GATEWAY_HOST__
+    port: 443
+    cipher: chacha20-ietf-poly1305
+    password: "__SS_AUTO_PASSWORD__"
+    udp: true
+  - name: "网关-钉死"
+    type: shadowsocks
+    server: __GATEWAY_HOST__
+    port: 2053
+    cipher: chacha20-ietf-poly1305
+    password: "__SS_PIN_PASSWORD__"
+    udp: true
+
+proxy-groups:
+  # 手动选择：要稳定 IP 选钉死，要可用性选自动。
+  # 组内不放 DIRECT：两个入口都断时 fail-closed，不静默直连泄漏。
+  - name: "家宽出口"
+    type: select
+    proxies:
+      - "网关-钉死"
+      - "网关-自动"
+
+rules:
+  # 精简模板：全部走家宽出口。需要分流时自行加规则，
+  # 注意别把本应走家宽的流量误放 DIRECT。
+  - MATCH,家宽出口

@@ -8,25 +8,65 @@
 /config.yml
 /output*.yaml
 /subscription*.yaml
+/vpngate-home*.yaml
+/mobile*.yaml
+/gateway*.yaml
 
-# ---- 运行状态与日志 ----
+# 部署目录里生成的配置（任意层级，按文件名特征）
+**/client-*.yaml
+**/gateway-config.generated.yaml
+**/*.generated.yaml
+**/*.generated.yml
+
+# ---- 运行状态、报告与日志 ----
 harvest_state.json
 **/harvest_state.json
+**/state.json
+**/*-state.json
+**/report*.json
+**/report*.md
+**/*-report.json
+**/*-report.md
 *.log
 logs/
+**/logs/
 
 # ---- 秘密与凭据 ----
 .env
 .env.*
 !.env.example
+**/.env
+**/.env.*
+!**/.env.example
 sspass*.txt
 *password*.txt
 *token*.txt
+*secret*.txt
 *.key
 *.pem
 *.p12
 *.pfx
 credentials*.json
+**/credentials*.json
+# 控制台 token / 风险评分 key / UR 兜底凭据（本地 0600 文件）
+console-token*
+**/console-token*
+risk-api-key*
+**/risk-api-key*
+ur-fallback*.json
+**/ur-fallback*.json
+ur-fallback*.txt
+**/ur-fallback*.txt
+*fallback-credentials*
+**/*fallback-credentials*
+
+# ---- Docker 网关数据卷 / 本地覆盖 ----
+data/
+**/gateway-data/
+docker-compose.override.yaml
+docker-compose.override.yml
+**/docker-compose.override.yaml
+**/docker-compose.override.yml
 
 # ---- Python ----
 __pycache__/
@@ -44,8 +84,13 @@ venv/
 # ---- 模板必须入库（占位符 + 假节点）----
 !/templates/
 !/templates/*.yaml
+!/templates/*.yml
+!/templates/*.js
+!/templates/Dockerfile.gateway
+!/templates/docker-compose.yaml
 
-# ---- examples: generated YAML excluded except the dated snapshot example ----
+# ---- examples: 生成 YAML 默认排除，仅保留标注日期的快照案例 ----
 examples/*.yaml
 examples/*.yml
 !examples/us-airport-merge.yaml
+!examples/jp-kr-airport-merge.yaml

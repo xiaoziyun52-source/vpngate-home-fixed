@@ -1,0 +1,136 @@
+# 境外小机网关（modern 形态）模板（clean-room，未端到端实测）
+#
+# 与 templates/gateway-config.yaml 的关系：同一网关形态的较新写法
+# 示例——SS 自动/钉死双入口 + 本地 external-controller（供
+# scripts/console.py 只读读 /version）+ fake-ip DNS。真实配置由
+# scripts/harvest.py 在小机上生成与保鲜，本文件只是结构参考：
+# 节点/密码/secret 均为占位符与假节点（203.0.113.x 文档段），
+# 不可直接使用。要求 Mihomo >= 1.19.34。
+#
+# 安全要点：
+# - external-controller 只绑 127.0.0.1；secret 占位符必须换成强
+#   随机值并保密，不要把 controller 暴露到公网。
+# - SS 入口对公网开放 = 知道密码即可借家宽出口：强密码 +
+#   防火墙来源限制。端口与 harvest.py 默认一致（自动 443 /
+#   钉死 2053）。
+# - 钉死入口 fail-closed：只在钉死节点判死时由 harvest 改写
+#   指向，不因更快而漂移；组内不放 DIRECT 防静默泄漏。
+# - 志愿者节点随时下线，IP 质量未知（不做明文 IP 信誉查询）。
+
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: false
+unified-delay: true
+tcp-concurrent: true
+find-process-mode: "off"
+
+# 本地控制面：console.py --clash-api http://127.0.0.1:9090 只读使用
+external-controller: 127.0.0.1:9090
+secret: "__REPLACE_WITH_STRONG_RANDOM_SECRET__"
+
+profile:
+  store-selected: false
+  store-fake-ip: false
+
+sniffer:
+  enable: false
+
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+  default-nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
+  # DoH 经家宽出口，防 DNS 泄漏
+  nameserver:
+    - "https://cloudflare-dns.com/dns-query#家宽出口"
+    - "https://dns.google/dns-query#家宽出口"
+
+listeners:
+  - name: ss-auto-in
+    type: shadowsocks
+    listen: 0.0.0.0
+    port: 443
+    cipher: chacha20-ietf-poly1305
+    # 占位符：替换为强随机密码（秘密，不要入库/外传）
+    password: "__SS_AUTO_PASSWORD__"
+    udp: true
+    proxy: "家宽出口"
+  - name: ss-pinned-in
+    type: shadowsocks
+    listen: 0.0.0.0
+    port: 2053
+    cipher: chacha20-ietf-poly1305
+    password: "__SS_PIN_PASSWORD__"
+    udp: true
+    proxy: "HOME-US-PINNED-01"
+
+proxies:
+  # 假节点：证书为占位文本，不可直接用。真实节点由 harvest.py
+  # 从 HTTPS 清单经 allowlist 清洗后写入（危险 OpenVPN 指令全丢弃）。
+  - name: "HOME-US-PINNED-01"
+    type: openvpn
+    server: 203.0.113.31
+    port: 1194
+    proto: udp
+    username: "REPLACE_WITH_NODE_USERNAME"
+    password: "REPLACE_WITH_NODE_PASSWORD"
+    ca: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CA-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    cert: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CLIENT-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    key: |
+      -----BEGIN PRIVATE KEY-----
+      PLACEHOLDER-PRIVATE-KEY-NOT-REAL-DO-NOT-USE
+      -----END PRIVATE KEY-----
+  - name: "HOME-US-01"
+    type: openvpn
+    server: 203.0.113.11
+    port: 1194
+    proto: udp
+    username: "REPLACE_WITH_NODE_USERNAME"
+    password: "REPLACE_WITH_NODE_PASSWORD"
+    ca: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CA-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    cert: |
+      -----BEGIN CERTIFICATE-----
+      PLACEHOLDER-CLIENT-CERTIFICATE-NOT-REAL-DO-NOT-USE
+      -----END CERTIFICATE-----
+    key: |
+      -----BEGIN PRIVATE KEY-----
+      PLACEHOLDER-PRIVATE-KEY-NOT-REAL-DO-NOT-USE
+      -----END PRIVATE KEY-----
+
+proxy-groups:
+  - name: "家宽优选"
+    type: url-test
+    url: "https://www.gstatic.com/generate_204"
+    interval: 300
+    tolerance: 100
+    proxies:
+      - "HOME-US-01"
+  # 家宽出口：优选全挂时回落钉死节点；不放 DIRECT（fail-closed）
+  - name: "家宽出口"
+    type: fallback
+    url: "https://www.gstatic.com/generate_204"
+    interval: 300
+    proxies:
+      - "家宽优选"
+      - "HOME-US-PINNED-01"
+
+rules:
+  - MATCH,家宽出口
