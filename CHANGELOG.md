@@ -2,6 +2,15 @@
 
 本项目为按功能描述干净重写的独立实现，与 VPN Gate 官方及任何既有同类项目无隶属关系。版本号指本仓库自身的发布。
 
+## v2.1 — 2026-12-20
+
+补齐 v2 缺失项，安全口径不变：
+
+- 控制台批量测速：单节点 + 批量（当前显示），只调用回环 Clash/Mihomo API，并发上限 4、进度显示、组外/报告外节点跳过、无 Clash 时只读禁用；secret 不进页面源码与日志；`--clash-api` 非回环拒绝，新增 `--clash-group`、`--speed-timeout-ms`。对真实 Mihomo 未端到端实测（mock 验证）。
+- 三语 README：新增 `README.en.md`、`README.ja.md`，三版顶部互链，安全口径与未实测清单一致。
+- 测试扩覆盖至 15 个文件：新增控制台测速（mock Clash）、网关可靠性、harvest 状态快照、移动端、解析边界、密码 YAML 安全/公开主机校验、池增厚与质量档位、风险评分与 UR 守卫、Worker mock、残留回归；`run_all.py` 全过、0 skip。
+- 集成验证：JP/KR 双池真名单生成、harvest `--skip-openvpn-test` 真跑生成、build_mobile 真生成、install `--dry-run`、doctor `--offline`、compose YAML 解析与 Dockerfile 静态检查（本机无 docker，未构建镜像，已标注）。
+
 ## v2 — 2026-12-20
 
 吸收同类方案 v0.8 公开功能描述中的能力面，安全口径保持并收紧（见 `SECURITY.md`）。全部文字、模板与实现为原创，未复制既有项目的文档、模板或代码。
